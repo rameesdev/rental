@@ -1579,18 +1579,40 @@
         let selectedFlatPersonIndex;
 
         /* ---- Show Payment History ---- */
-        function showHistory(personIndex) {
+        // Histories are not part of the flats list (it would make the first load
+        // huge); each one is fetched when its History button is clicked.
+        let historyRequest = 0;
+        async function showHistory(personIndex) {
             selectedFlatPersonIndex = personIndex;
             const person = flats[selectedFlat][personIndex];
             const historySection = document.getElementById('history-section');
             const historyList    = document.getElementById('payment-history');
+            historyList.innerHTML = '<li style="text-align:center;padding:16px;color:var(--text-3)">Loading history…</li>';
+            document.getElementById('person-name').textContent = person.name;
+            historySection.classList.add('active');
+
+            const thisRequest = ++historyRequest;
+            let history;
+            try {
+                const monthParam = selectedMonth ? `?month=${encodeURIComponent(selectedMonth)}` : '';
+                const response = await fetch(`/api/flats/${encodeURIComponent(selectedFlat)}/persons/${encodeURIComponent(person.id)}/history${monthParam}`);
+                if (response.status === 401) { location.reload(); return; }
+                if (!response.ok) throw new Error('Failed to load history');
+                history = (await response.json()).history;
+            } catch (error) {
+                if (thisRequest !== historyRequest) return;
+                console.error('Error loading history:', error.message);
+                historyList.innerHTML = '<li style="text-align:center;padding:16px;color:var(--danger)">Could not load history. Please try again.</li>';
+                return;
+            }
+            if (thisRequest !== historyRequest) return; // another person was opened meanwhile
             historyList.innerHTML = '';
 
             let isPreviousCustomerHistory = false;
             let hasHiddenItems = false;
 
-            for (let i = person.history.length - 1; i >= 0; i--) {
-                const payment = person.history[i];
+            for (let i = history.length - 1; i >= 0; i--) {
+                const payment = history[i];
                 const listItem = document.createElement('li');
                 const paymentDate = new Date(payment.date);
                 const formattedDate = `${paymentDate.getDate()}/${paymentDate.getMonth()+1}/${paymentDate.getFullYear()}`;
@@ -1679,8 +1701,6 @@
                 historyList.appendChild(toggleBtnLi);
             }
 
-            document.getElementById('person-name').textContent = person.name;
-            historySection.classList.add('active');
             historySection.scrollIntoView({ behavior: 'smooth', block: 'start' });
         }
 

@@ -198,14 +198,14 @@
 
         async function loadMonth(month) {
             if (!monthCache[month]) {
-                const res = await fetch("/api/month-statitics?month=" + encodeURIComponent(month));
+                const res = await fetch("/api/month-statitics?month=" + encodeURIComponent(month) + "&tz=" + new Date().getTimezoneOffset());
                 if (!res.ok) throw new Error("Failed to load " + month);
                 monthCache[month] = (await res.json()).data[0].data;
             }
             return monthCache[month];
         }
 
-        fetch("/api/month-statitics")
+        fetch("/api/month-statitics?tz=" + new Date().getTimezoneOffset())
             .then(res => res.json())
             .then(res => {
                 const sortKey = (m) => { const [mm, yy] = m.split("/").map(Number); return yy * 100 + mm; };

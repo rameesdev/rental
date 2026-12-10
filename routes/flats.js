@@ -90,18 +90,25 @@ router.post('/flats', async (req, res) => {
     }
 });
 
+// Payment histories are most of the data and only the History panel needs them,
+// so the flats list leaves them out; the panel loads one person's history from
+// /flats/:flat/persons/:id/history.
+const NO_HISTORY = { 'persons.history': 0 };
+
+const latestMonthName = async () =>
+    (await Month.findOne({}, { month: 1 }).sort({ date: -1 }).lean())?.month;
+
 router.get('/flats', async (req, res) => {
     try {
         const { username } = req.session;
         const admin = isAdmin(username);
         const { month } = req.query;
         if (month) {
-            // Only the month name is needed here, not the stored snapshot.
-            const latest = await Month.findOne({}, { month: 1 }).sort({ date: -1 }).lean();
             let flats;
-            if (!latest || latest.month === month) flats = await Flat.find();
+            const latest = await latestMonthName();
+            if (!latest || latest === month) flats = await Flat.find({}, NO_HISTORY);
             else {
-                const oldMonth = await Month.findOne({ month }).lean();
+                const oldMonth = await Month.findOne({ month }, { 'data.persons.history': 0 }).lean();
                 flats = oldMonth ? oldMonth.data : [];
             }
             return res.json({ flats, username, isAdmin: admin });
@@ -109,7 +116,7 @@ router.get('/flats', async (req, res) => {
         // Not .lean(): some stored rent/pending values are text ("1750"); a hydrated
         // document casts them to numbers through the schema before they reach the page.
         const [flats, monthDocs] = await Promise.all([
-            Flat.find(),
+            Flat.find({}, NO_HISTORY),
             Month.find({}, { month: 1 }).sort({ date: -1 }).lean(),
         ]);
         const months = monthDocs.map((m) => m.month);
@@ -119,6 +126,49 @@ router.get('/flats', async (req, res) => {
         res.status(500).json({ message: err.message });
     }
 });
+
+// One person's payment history. ?month= picks a closed month's snapshot;
+// without it, or for the latest month, the live history is returned.
+router.get('/flats/:flatName/persons/:personId/history', async (req, res) => {
+    try {
+        const { flatName, personId } = req.params;
+        const { month } = req.query;
+        const latest = month ? await latestMonthName() : null;
+        let person;
+        if (month && latest && month !== latest) {
+            const doc = await Month.findOne({ month }, { data: { $elemMatch: { name: flatName } } }).lean();
+            person = doc?.data?.[0]?.persons?.find((p) => p.id === personId);
+        } else {
+            const flat = await Flat.findOne({ name: flatName }, { persons: { $elemMatch: { id: personId } } });
+            person = flat?.persons?.[0];
+        }
+        if (!person) return res.status(404).json({ message: 'Person not found' });
+        res.json({ history: person.history || [] });
+    } catch (err) {
+        console.log(err.message);
+        res.status(500).json({ message: err.message });
+    }
+});
+
+// Keeps only the history entries dated inside `month` (MM/YYYY) in the browser's
+// time zone (tz = Date.getTimezoneOffset(), in minutes), which is all the
+// statistics page uses.
+function onlyMonthPayments(flats, month, tz) {
+    const [m, y] = month.split('/').map(Number);
+    const offset = (Number.isFinite(tz) ? tz : 0) * 60000;
+    const start = Date.UTC(y, m - 1, 1) + offset;
+    const end = Date.UTC(y, m, 1) + offset;
+    return flats.map((f) => ({
+        ...f,
+        persons: (f.persons || []).map((p) => ({
+            ...p,
+            history: (p.history || []).filter((h) => {
+                const t = new Date(h.date).getTime();
+                return t >= start && t < end;
+            }),
+        })),
+    }));
+}
 
 // Statistics load one month at a time (every snapshot holds all flats with their
 // full history, so sending all months at once grows with every month).
@@ -140,6 +190,7 @@ router.get('/month-statitics', async (req, res) => {
             if (!doc) return res.status(404).json({ message: 'Month not found' });
             data = doc.data || [];
         }
+        data = onlyMonthPayments(data, wanted, Number(req.query.tz));
         res.json({ months, data: [{ month: wanted, data }] });
     } catch (err) {
         console.log(err.message);
@@ -328,7 +379,11 @@ router.post('/backup', async (req, res) => {
         if (!jsonData || typeof csvContent !== 'string') {
             return res.status(400).json({ error: 'jsonData and csvContent are required' });
         }
-        await Backup.create({ date: jsonData.date, data: jsonData, csv: csvContent });
+        // The page no longer holds payment histories, so the JSON backup is taken
+        // from the database to keep it complete.
+        const flats = (await Flat.find()).map((f) => f.toJSON());
+        const date = jsonData.date || new Date();
+        await Backup.create({ date, data: { date, flats }, csv: csvContent });
 
         // Awaited on purpose: a serverless function may be frozen as soon as the
         // response is sent, so a fire-and-forget email could never go out.
