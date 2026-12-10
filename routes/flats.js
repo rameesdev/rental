@@ -50,6 +50,30 @@ async function uploadDocs(files, folderId) {
 
 const findPerson = (flat, personId) => flat?.persons.find((p) => p.id === personId);
 
+const toNumber = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : 0;
+};
+
+// Some older records hold rent/pending as text ("1750"), and MongoDB refuses $inc on
+// text. When that happens, store that one person's rent/pending as numbers (same
+// values) and run the update again.
+async function withNumericBalance(flatName, personId, update) {
+    try {
+        return await update();
+    } catch (err) {
+        if (err.code !== 14) throw err; // 14 = TypeMismatch
+        const raw = await Flat.collection.findOne({ name: flatName });
+        const p = raw?.persons?.find((x) => x.id === personId);
+        if (!p) throw err;
+        await Flat.collection.updateOne(
+            { name: flatName, persons: { $elemMatch: { id: personId, pending: p.pending, rent: p.rent } } },
+            { $set: { 'persons.$.pending': toNumber(p.pending), 'persons.$.rent': toNumber(p.rent) } }
+        );
+        return update();
+    }
+}
+
 /* ---------- flats ---------- */
 
 router.post('/flats', async (req, res) => {
@@ -74,14 +98,16 @@ router.get('/flats', async (req, res) => {
         if (month) {
             const latest = await Month.findOne().sort({ date: -1 }).lean();
             let flats;
-            if (!latest || latest.month === month) flats = await Flat.find().lean();
+            if (!latest || latest.month === month) flats = await Flat.find();
             else {
                 const oldMonth = await Month.findOne({ month }).lean();
                 flats = oldMonth ? oldMonth.data : [];
             }
             return res.json({ flats, username, isAdmin: admin });
         }
-        const flats = await Flat.find().lean();
+        // Not .lean(): some stored rent/pending values are text ("1750"); a hydrated
+        // document casts them to numbers through the schema before they reach the page.
+        const flats = await Flat.find();
         const months = (await Month.find({}, { month: 1 }).sort({ date: -1 }).lean()).map((m) => m.month);
         res.json({ flats, username, isAdmin: admin, months });
     } catch (err) {
@@ -95,7 +121,7 @@ router.get('/flats', async (req, res) => {
 router.get('/month-statitics', async (req, res) => {
     try {
         const data = await Month.find().sort({ date: -1 }).lean();
-        if (data.length) data[0].data = await Flat.find().lean();
+        if (data.length) data[0].data = (await Flat.find()).map((f) => f.toJSON());
         res.json({ data });
     } catch (err) {
         console.log(err.message);
@@ -216,10 +242,12 @@ router.post('/flats/:flatName/persons/:personId/payment', async (req, res) => {
         const personMatch = requestId
             ? { id: personId, 'history.requestId': { $ne: requestId } }
             : { id: personId };
-        const updated = await Flat.findOneAndUpdate(
-            { name: flatName, persons: { $elemMatch: personMatch } },
-            { $inc: { 'persons.$.pending': -amount }, $push: { 'persons.$.history': entry } },
-            { new: true }
+        const updated = await withNumericBalance(flatName, personId, () =>
+            Flat.findOneAndUpdate(
+                { name: flatName, persons: { $elemMatch: personMatch } },
+                { $inc: { 'persons.$.pending': -amount }, $push: { 'persons.$.history': entry } },
+                { new: true }
+            )
         );
 
         if (updated) return res.status(200).json(findPerson(updated, personId));
@@ -257,12 +285,14 @@ router.delete('/flats/:flatName/persons/:personId/payment/:paymentId', async (re
         const pid = new mongoose.Types.ObjectId(paymentId);
         // Only succeeds while the payment is still there, so two deletes of the
         // same payment cannot restore the amount twice.
-        const result = await Flat.updateOne(
-            { name: flatName, persons: { $elemMatch: { id: personId, 'history._id': pid } } },
-            {
-                $inc: { 'persons.$.pending': Number(payment.amount) || 0 },
-                $pull: { 'persons.$.history': { _id: pid } },
-            }
+        const result = await withNumericBalance(flatName, personId, () =>
+            Flat.updateOne(
+                { name: flatName, persons: { $elemMatch: { id: personId, 'history._id': pid } } },
+                {
+                    $inc: { 'persons.$.pending': toNumber(payment.amount) },
+                    $pull: { 'persons.$.history': { _id: pid } },
+                }
+            )
         );
         if (!result.modifiedCount) return res.status(404).json({ message: 'Payment not found' });
         res.status(200).json({ message: 'Payment deleted successfully' });
@@ -320,7 +350,7 @@ router.post('/next-month', async (req, res) => {
 
         // Freeze the month being closed: store its final state as its snapshot.
         const closing = await Month.findOne().sort({ date: -1 });
-        const snapshot = await Flat.find().lean();
+        const snapshot = (await Flat.find()).map((f) => f.toJSON());
 
         try {
             await Month.create({ month: newMonth, date: Date.now(), data: [] });
@@ -337,6 +367,8 @@ router.post('/next-month', async (req, res) => {
         }
 
         // Add one month's rent to every tenant's balance in a single server-side update.
+        // $convert handles values stored as text ("1750"); missing/invalid count as 0.
+        const num = (v) => ({ $convert: { input: v, to: 'double', onError: 0, onNull: 0 } });
         await Flat.updateMany({}, [
             {
                 $set: {
@@ -347,7 +379,7 @@ router.post('/next-month', async (req, res) => {
                             in: {
                                 $mergeObjects: [
                                     '$$p',
-                                    { pending: { $add: [{ $ifNull: ['$$p.pending', 0] }, { $ifNull: ['$$p.rent', 0] }] } },
+                                    { pending: { $add: [num('$$p.pending'), num('$$p.rent')] } },
                                 ],
                             },
                         },
