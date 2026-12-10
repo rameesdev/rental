@@ -96,7 +96,8 @@ router.get('/flats', async (req, res) => {
         const admin = isAdmin(username);
         const { month } = req.query;
         if (month) {
-            const latest = await Month.findOne().sort({ date: -1 }).lean();
+            // Only the month name is needed here, not the stored snapshot.
+            const latest = await Month.findOne({}, { month: 1 }).sort({ date: -1 }).lean();
             let flats;
             if (!latest || latest.month === month) flats = await Flat.find();
             else {
@@ -107,8 +108,11 @@ router.get('/flats', async (req, res) => {
         }
         // Not .lean(): some stored rent/pending values are text ("1750"); a hydrated
         // document casts them to numbers through the schema before they reach the page.
-        const flats = await Flat.find();
-        const months = (await Month.find({}, { month: 1 }).sort({ date: -1 }).lean()).map((m) => m.month);
+        const [flats, monthDocs] = await Promise.all([
+            Flat.find(),
+            Month.find({}, { month: 1 }).sort({ date: -1 }).lean(),
+        ]);
+        const months = monthDocs.map((m) => m.month);
         res.json({ flats, username, isAdmin: admin, months });
     } catch (err) {
         console.log(err.message);
@@ -116,13 +120,27 @@ router.get('/flats', async (req, res) => {
     }
 });
 
+// Statistics load one month at a time (every snapshot holds all flats with their
+// full history, so sending all months at once grows with every month).
+// Without ?month=: the list of months plus the latest month.
 // The latest month has no stored snapshot until it is closed, so it is filled
 // with the live data here (this replaces the old MongoDB change stream).
 router.get('/month-statitics', async (req, res) => {
     try {
-        const data = await Month.find().sort({ date: -1 }).lean();
-        if (data.length) data[0].data = (await Flat.find()).map((f) => f.toJSON());
-        res.json({ data });
+        const monthDocs = await Month.find({}, { month: 1 }).sort({ date: -1 }).lean();
+        const months = monthDocs.map((m) => m.month);
+        const latest = months[0];
+        const wanted = typeof req.query.month === 'string' ? req.query.month : latest;
+        if (!wanted) return res.json({ months, data: [] });
+
+        let data;
+        if (wanted === latest) data = (await Flat.find()).map((f) => f.toJSON());
+        else {
+            const doc = await Month.findOne({ month: wanted }, { data: 1 }).lean();
+            if (!doc) return res.status(404).json({ message: 'Month not found' });
+            data = doc.data || [];
+        }
+        res.json({ months, data: [{ month: wanted, data }] });
     } catch (err) {
         console.log(err.message);
         res.status(500).json({ message: err.message });
@@ -349,7 +367,7 @@ router.post('/next-month', async (req, res) => {
         if (await Month.exists({ month: newMonth })) return res.status(404).json('month already exist');
 
         // Freeze the month being closed: store its final state as its snapshot.
-        const closing = await Month.findOne().sort({ date: -1 });
+        const closing = await Month.findOne({}, { _id: 1 }).sort({ date: -1 }).lean();
         const snapshot = (await Flat.find()).map((f) => f.toJSON());
 
         try {
@@ -361,10 +379,7 @@ router.post('/next-month', async (req, res) => {
             throw err;
         }
 
-        if (closing) {
-            closing.data = snapshot;
-            await closing.save();
-        }
+        if (closing) await Month.updateOne({ _id: closing._id }, { $set: { data: snapshot } });
 
         // Add one month's rent to every tenant's balance in a single server-side update.
         // $convert handles values stored as text ("1750"); missing/invalid count as 0.

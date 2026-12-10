@@ -184,44 +184,59 @@
         }
         const monthNames = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
         
+        // Months are loaded one at a time and kept here once loaded.
+        const monthCache = {};
+
+        function showMonth(month, monthData) {
+            const [m, y] = month.split("/");
+            currentMonth = Number(m);
+            currentYear = y;
+            currentYearN = y;
+            data = monthData;
+            render();
+        }
+
+        async function loadMonth(month) {
+            if (!monthCache[month]) {
+                const res = await fetch("/api/month-statitics?month=" + encodeURIComponent(month));
+                if (!res.ok) throw new Error("Failed to load " + month);
+                monthCache[month] = (await res.json()).data[0].data;
+            }
+            return monthCache[month];
+        }
+
         fetch("/api/month-statitics")
             .then(res => res.json())
             .then(res => {
-                fullData = res.data.sort((a, b) => {
-                    let [aMonth, aYear] = a.month.split("/").map(Number);
-                    let [bMonth, bYear] = b.month.split("/").map(Number);
-                    return bYear - aYear || bMonth - aMonth;
-                });
-
-                if (fullData.length > 0) {
-                    data = fullData[0].data;
-                    let [latestMonth, latestYear] = fullData[0].month.split("/");
-                    currentMonth = Number(latestMonth);
-                    currentYear = latestYear;
-                    currentYearN = latestYear;
-                    render();
+                const sortKey = (m) => { const [mm, yy] = m.split("/").map(Number); return yy * 100 + mm; };
+                const months = (res.months || []).slice().sort((a, b) => sortKey(b) - sortKey(a));
+                if (res.data && res.data[0]) {
+                    monthCache[res.data[0].month] = res.data[0].data;
+                    showMonth(res.data[0].month, res.data[0].data);
                 }
-
                 const selectMonthButton = document.getElementById("monthSelect");
-                fullData.forEach((val, index) => {
+                months.forEach(month => {
                     const option = document.createElement("option");
-                    option.value = index;
-                    option.textContent = val.month;
+                    option.value = month;
+                    option.textContent = month;
                     selectMonthButton.appendChild(option);
                 });
+                if (res.data && res.data[0]) selectMonthButton.value = res.data[0].month;
             });
 
         let chart;
-        document.getElementById("monthSelect").onchange = (e) => {
-            let selectedData = fullData[e.target.value];
-            if (!selectedData) return;
-
-            let [selectedMonth, selectedYear] = selectedData.month.split("/");
-            currentMonth = Number(selectedMonth);
-            currentYear = selectedYear;
-            currentYearN = selectedYear;
-            data = selectedData.data;
-            render();
+        document.getElementById("monthSelect").onchange = async (e) => {
+            const month = e.target.value;
+            if (!month) return;
+            e.target.disabled = true;
+            try {
+                showMonth(month, await loadMonth(month));
+            } catch (err) {
+                console.error(err);
+                alert("Could not load " + month + ". Please try again.");
+            } finally {
+                e.target.disabled = false;
+            }
         };
 
         let render = () => {
