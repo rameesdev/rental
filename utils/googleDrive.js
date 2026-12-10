@@ -1,95 +1,50 @@
 const { google } = require('googleapis');
 const path = require('path');
-const fs = require('fs');
+const { Readable } = require('stream');
 
-const SERVICE_ACCOUNT_KEY_FILE = path.join('./driveKey.json');
-
-const auth = new google.auth.GoogleAuth({
-  keyFile: SERVICE_ACCOUNT_KEY_FILE,
-  scopes: ['https://www.googleapis.com/auth/drive'],
-});
-
-const drive = google.drive({ version: 'v3', auth });
-
-// async function createFolder(folderName, userEmail) {
-//   const fileMetadata = {
-//     'name': folderName,
-//     'mimeType': 'application/vnd.google-apps.folder'
-//   };
-//   const response = await drive.files.create({
-//     resource: fileMetadata,
-//     fields: 'id'
-//   });
-//   const folderId = response.data.id;
-
-//   // Share the folder with your personal Google account
-//   await drive.permissions.create({
-//     fileId: folderId,
-//     resource: {
-//       role: 'writer',
-//       type: 'user',
-//       emailAddress: userEmail
-//     }
-//   });
-// console.log(response.data)
-//   return folderId;
-// }
-
-async function uploadFile(filePath, folderId, fileName,mimeType) {
-  const fileMetadata = {
-    'name': fileName,
-    parents: [folderId]
-  };
-  const media = {
-    mimeType: mimeType||'image/jpeg', // Adjust mimeType as needed
-    body: fs.createReadStream(filePath)
-  };
-  const response = await drive.files.create({
-    resource: fileMetadata,
-    media: media,
-    fields: 'id, webViewLink, webContentLink'
-  });
-  return response.data;
-
+// Credentials: on Vercel put the service-account JSON in GOOGLE_SERVICE_ACCOUNT_JSON
+// (raw JSON or base64). Locally driveKey.json still works.
+function authOptions() {
+    const raw = process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
+    const scopes = ['https://www.googleapis.com/auth/drive'];
+    if (raw) {
+        const text = raw.trim().startsWith('{') ? raw : Buffer.from(raw, 'base64').toString('utf8');
+        return { credentials: JSON.parse(text), scopes };
+    }
+    return { keyFile: path.join(__dirname, '..', 'driveKey.json'), scopes };
 }
-async function createFolder(folderName, parentFolderId) {
-  try {
-    const fileMetadata = {
-      name: folderName,
-      mimeType: 'application/vnd.google-apps.folder',
-      parents: [parentFolderId],
-    };
 
-    const folder = await drive.files.create({
-      resource: fileMetadata,
-      fields: 'id',
+let drive;
+function getDrive() {
+    if (!drive) drive = google.drive({ version: 'v3', auth: new google.auth.GoogleAuth(authOptions()) });
+    return drive;
+}
+
+// Uploads an in-memory file (multer memoryStorage) — nothing is written to disk.
+async function uploadFile(buffer, folderId, fileName, mimeType) {
+    const response = await getDrive().files.create({
+        resource: { name: fileName, parents: [folderId] },
+        media: { mimeType: mimeType || 'image/jpeg', body: Readable.from(buffer) },
+        fields: 'id, webViewLink, webContentLink',
+    });
+    return response.data;
+}
+
+async function createFolder(folderName, parentFolderId) {
+    const folder = await getDrive().files.create({
+        resource: {
+            name: folderName,
+            mimeType: 'application/vnd.google-apps.folder',
+            parents: [parentFolderId],
+        },
+        fields: 'id',
     });
     return folder.data;
-
-  
-  } catch (error) {
-    console.error(`Error creating folder: ${error}`);
-  }
 }
+
 async function getFile(fileId) {
-  try {
-      const response = await drive.files.get({
-          fileId: fileId,
-          alt: 'media',
-      }, { responseType: 'arraybuffer' });
-
-      return response.data;
-
-  } catch (error) {
-      console.error('Error retrieving file:', error);
-      throw error; // Propagate the error back to the caller
-  }
+    const response = await getDrive().files.get({ fileId, alt: 'media' }, { responseType: 'arraybuffer' });
+    return response.data;
 }
 
-
-
-module.exports = {
-  createFolder,
-  uploadFile,
-  getFile
-};
+module.exports = { createFolder, uploadFile, getFile };

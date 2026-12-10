@@ -1,494 +1,409 @@
 const express = require('express');
 const router = express.Router();
-const { v4: uuidv4 } = require('uuid');
-const { Flat, Person } = require('../models/Flat.js');
-const LastPersonId = require('../models/LastPersonId');
-const { Backup, Month } = require("../models/Backup.js")
-const jwt = require("jsonwebtoken")
-const { createFolder, uploadFile, getFile } = require("../utils/googleDrive.js")
+const mongoose = require('mongoose');
+const { randomUUID } = require('crypto');
+const jwt = require('jsonwebtoken');
 const multer = require('multer');
-const upload = multer({ dest: './uploads/' });
-require("dotenv").config();
 const nodemailer = require('nodemailer');
+const { Flat } = require('../models/Flat.js');
+const { Backup, Month } = require('../models/Backup.js');
+const { createFolder, uploadFile, getFile } = require('../utils/googleDrive.js');
+const { checkPassword, usernames, isAdmin } = require('../lib/auth');
+
+// Files stay in memory and go straight to Google Drive: Vercel has no writable disk,
+// and the old ./uploads folder kept every passport scan forever.
+// Vercel caps a request body at 4.5 MB, so keep the three files under that together.
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 4 * 1024 * 1024 } });
+const cpUpload = upload.fields([
+    { name: 'passportFront', maxCount: 1 },
+    { name: 'passportBack', maxCount: 1 },
+    { name: 'qrid', maxCount: 1 },
+]);
+
+const DRIVE_PARENT_FOLDER_ID = process.env.DRIVE_PARENT_FOLDER_ID || '1LlADbdd8NzANTgi39p5Hnc6XIASyKjxy';
+const MONTH_RE = /^(0[1-9]|1[0-2])\/\d{4}$/;
+
 const mailTransporter = nodemailer.createTransport({
-  service: 'gmail',
-  auth: {
-    user: process.env.GMAIL_EMAIL,
-    pass: process.env.GMAIL_PASSWORD
-  }
+    service: 'gmail',
+    auth: { user: process.env.GMAIL_EMAIL, pass: process.env.GMAIL_PASSWORD },
 });
 
-// Create a new flat [x]
+/* ---------- helpers ---------- */
+
+// Parses a money value; returns null when it is not a finite number.
+function toMoney(value) {
+    if (value === '' || value === null || value === undefined) return null;
+    const n = typeof value === 'number' ? value : Number(value);
+    return Number.isFinite(n) ? Math.round(n * 100) / 100 : null;
+}
+
+const str = (v, max = 200) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+
+async function uploadDocs(files, folderId) {
+    const out = {};
+    for (const field of ['passportFront', 'passportBack', 'qrid']) {
+        const f = files?.[field]?.[0];
+        if (f) out[field] = await uploadFile(f.buffer, folderId, field, f.mimetype);
+    }
+    return out;
+}
+
+const findPerson = (flat, personId) => flat?.persons.find((p) => p.id === personId);
+
+/* ---------- flats ---------- */
+
 router.post('/flats', async (req, res) => {
     try {
-        const { name } = req.body;
-        const flat = await Flat.findOne({ name })
-
-        if (flat) return res.json({ status: "error", message: "Flat name already exist" });
-
-        const newFlat = new Flat({ name, persons: [] });
-        const savedFlat = await newFlat.save();
+        const name = str(req.body.name, 100);
+        if (!name) return res.status(400).json({ message: 'Flat name is required' });
+        if (await Flat.exists({ name })) return res.json({ status: 'error', message: 'Flat name already exist' });
+        const savedFlat = await Flat.create({ name, persons: [] });
         res.status(201).json(savedFlat);
     } catch (err) {
+        if (err.code === 11000) return res.json({ status: 'error', message: 'Flat name already exist' });
+        console.log(err.message);
         res.status(500).json({ message: err.message });
-        console.log(err.message)
     }
 });
 
-// Get all flats  [x]
 router.get('/flats', async (req, res) => {
     try {
-        let flats;
+        const { username } = req.session;
+        const admin = isAdmin(username);
         const { month } = req.query;
         if (month) {
-            const currentMonth = await Month.findOne().sort({ date: -1 });
-            if (currentMonth.month == month) { flats = await Flat.find() }
+            const latest = await Month.findOne().sort({ date: -1 }).lean();
+            let flats;
+            if (!latest || latest.month === month) flats = await Flat.find().lean();
             else {
-                const oldMonth = await Month.findOne({ month });
-                if(oldMonth)flats = oldMonth.data;
-                else flats = []
+                const oldMonth = await Month.findOne({ month }).lean();
+                flats = oldMonth ? oldMonth.data : [];
             }
-        
-           console.log(flats,month)
-
-          return res.json({ flats, username: req.session.username });
+            return res.json({ flats, username, isAdmin: admin });
         }
-        flats =  await Flat.find();
-        let months = await Month.find().sort({date:-1}); 
-        months = months.map(value=>value.month);
-       
-        return res.json({ flats, username: req.session.username ,months});
-        
-
+        const flats = await Flat.find().lean();
+        const months = (await Month.find({}, { month: 1 }).sort({ date: -1 }).lean()).map((m) => m.month);
+        res.json({ flats, username, isAdmin: admin, months });
     } catch (err) {
+        console.log(err.message);
         res.status(500).json({ message: err.message });
-        console.log(err.message)
+    }
+});
 
-    }})
-    router.get('/month-statitics', async (req, res) => {
-        try {
-            
-            flats =  await Flat.find();
-            let months = await Month.find().sort({date:-1}); 
-            data = months
-            months = months.map(value=>value.month);
-           
-            return res.json({ data });
-            
-    
-        } catch (err) {
-            res.status(500).json({ message: err.message });
-            console.log(err.message)
-    
-        }})
+// The latest month has no stored snapshot until it is closed, so it is filled
+// with the live data here (this replaces the old MongoDB change stream).
+router.get('/month-statitics', async (req, res) => {
+    try {
+        const data = await Month.find().sort({ date: -1 }).lean();
+        if (data.length) data[0].data = await Flat.find().lean();
+        res.json({ data });
+    } catch (err) {
+        console.log(err.message);
+        res.status(500).json({ message: err.message });
+    }
+});
 
-// Route to add a person to a flat [x]
-const cpUpload = upload.fields([{ name: 'passportFront', maxCount: 1 }, { name: 'passportBack', maxCount: 1 }, { name: 'qrid', maxCount: 1 }])
-router.get("/logout",(req,res)=>{
-    res.clearCookie('token');
-    res.json("success")
-})
+/* ---------- persons ---------- */
+
 router.post('/flats/:flatName/persons', cpUpload, async (req, res) => {
     try {
-        const id = uuidv4()
         const { flatName } = req.params;
-        const { name, mobile, rent } = req.body; // Assuming id is provided by the frontend
+        const name = str(req.body.name);
+        const mobile = str(req.body.mobile, 50);
+        const rent = toMoney(req.body.rent);
+        if (!name) return res.status(400).json({ message: 'Name is required' });
+        if (rent === null || rent < 0) return res.status(400).json({ message: 'Rent must be a valid number' });
 
-        // Find flat by name
-        //passport
-        //qrid 
-        const files = req.files;
-        let folderData, passportFront, passportBack, qrid;
+        if (!(await Flat.exists({ name: flatName }))) return res.status(404).json({ message: 'Flat not found' });
 
+        const folderData = await createFolder(name, DRIVE_PARENT_FOLDER_ID);
+        const docs = await uploadDocs(req.files, folderData.id);
 
-
-        try {
-
-            folderData = await createFolder(name, "1LlADbdd8NzANTgi39p5Hnc6XIASyKjxy")
-
-            if (files.passportFront) passportFront = await uploadFile("./" + files.passportFront[0].path, folderData.id, "passportFront", files.passportFront[0].mimetype)
-            if (files.passportBack) passportBack = await uploadFile("./" + files.passportBack[0].path, folderData.id, "passportBack", files.passportBack[0].mimetype)
-            if (files.qrid) qrid = await uploadFile("./" + files.qrid[0].path, folderData.id, "qrid", files.qrid[0].mimetype)
-               
-
-        } catch (err) {
-            res.status(500).json({ message: err.message });
-            console.log(err);
-            return;
-
-        }
-
-        const flat = await Flat.findOne({ name: flatName });
-        if (!flat) {
-            return res.status(404).json({ message: 'Flat not found' });
-        }
-
-
-        // Create new person object
         const newPerson = {
-            id,
+            id: randomUUID(),
             name,
             mobile,
-            rent: parseFloat(rent),
-            pending: parseFloat(rent),
+            rent,
+            pending: rent,
             history: [],
             folderId: folderData.id,
-            passportBack,
-            passportFront, qrid
+            ...docs,
         };
-
-
-        flat.persons.push(newPerson);
-
-        // Save updated flat
-        const updatedFlat = await flat.save();
-
-        // Respond with updated flat object
+        await Flat.updateOne({ name: flatName }, { $push: { persons: newPerson } });
         res.status(201).json(newPerson);
     } catch (err) {
+        console.log(err.message);
         res.status(500).json({ message: err.message });
-        console.log(err.message)
     }
 });
 
-
-// Update a person in a flat
-router.put('/flats/:flatId/persons/:personId', cpUpload,async (req, res) => {
+router.put('/flats/:flatId/persons/:personId', cpUpload, async (req, res) => {
     try {
         const { flatId, personId } = req.params;
-        const { name, mobile, rent, pending } = req.body;
-        const flat = await Flat.findOne({ name: flatId });
-        if (!flat) {
-            return res.status(404).json({ message: 'Flat not found' });
-        }
-        let person = flat.persons.filter((value) => { if (value.id === personId) return value; })
-        person = person[0]
+        const name = str(req.body.name);
+        const mobile = str(req.body.mobile, 50);
+        const rent = toMoney(req.body.rent);
+        const pending = toMoney(req.body.pending);
+        if (!name) return res.status(400).json({ message: 'Name is required' });
+        if (rent === null || rent < 0) return res.status(400).json({ message: 'Rent must be a valid number' });
+        if (pending === null) return res.status(400).json({ message: 'Pending must be a valid number' });
 
-        if (!person) {
-            return res.status(404).json({ message: 'Person not found' });
+        const flat = await Flat.findOne({ name: flatId }).lean();
+        if (!flat) return res.status(404).json({ message: 'Flat not found' });
+        const person = findPerson(flat, personId);
+        if (!person) return res.status(404).json({ message: 'Person not found' });
+
+        const set = {
+            'persons.$.name': name,
+            'persons.$.mobile': mobile,
+            'persons.$.rent': rent,
+            'persons.$.pending': pending,
+        };
+        if (req.files && Object.keys(req.files).length) {
+            const folderId = person.folderId || (await createFolder(name, DRIVE_PARENT_FOLDER_ID)).id;
+            set['persons.$.folderId'] = folderId;
+            const docs = await uploadDocs(req.files, folderId);
+            for (const [k, v] of Object.entries(docs)) set[`persons.$.${k}`] = v;
         }
-        
-        
-                // Find flat by name
-                //passport
-                //qrid 
-                const files = req.files;
-                let folderData, passportFront, passportBack, qrid;
-                    if(!person.folderId)folderData = await createFolder(name, "1LlADbdd8NzANTgi39p5Hnc6XIASyKjxy")
-                    else folderData = {id:person.folderId};
-                    if (files.passportFront) passportFront = await uploadFile("./" + files.passportFront[0].path, folderData.id, "passportFront", files.passportFront[0].mimetype)
-                    if (files.passportBack) passportBack = await uploadFile("./" + files.passportBack[0].path, folderData.id, "passportBack", files.passportBack[0].mimetype)
-                    if (files.qrid) qrid = await uploadFile("./" + files.qrid[0].path, folderData.id, "qrid", files.qrid[0].mimetype)
-             
-        person.name = name;
-        person.mobile = mobile;
-        person.rent = rent;
-        person.pending = pending;
-        if(passportFront)person.passportFront=passportFront;
-        if(passportBack)person.passportBack=passportBack;
-        if(qrid)person.qrid =qrid;
-        const updatedFlat = await flat.save();
+
+        // Positional update: only this person's fields change, so a payment that
+        // lands at the same moment is not overwritten by a whole-document save.
+        const updatedFlat = await Flat.findOneAndUpdate(
+            { name: flatId, 'persons.id': personId },
+            { $set: set },
+            { new: true }
+        );
         res.json(updatedFlat);
     } catch (err) {
-        console.log(err.message)
+        console.log(err.message);
         res.status(500).json({ message: err.message });
     }
 });
 
-// Delete a person from a flat
 router.delete('/flats/:flatName/persons/:personId', async (req, res) => {
     try {
         const { flatName, personId } = req.params;
-        const {password}=req.body;
-        if(!password)return res.status(404).json({message:"password required"})
-        if(password!=process.env.PASSWORD)return res.status(400).json({message:"wrong password"})
-        const flat = await Flat.findOne({
-            name: flatName,
-        })
-        if (!flat) {
-            return res.status(404).json({ message: 'Flat not found' });
-        }
-        const remainingPersons = flat.persons.filter(value => { if (value.id != personId) { return value } })
-        flat.persons = remainingPersons;
+        const { password } = req.body || {};
+        if (!password) return res.status(404).json({ message: 'password required' });
+        if (!checkPassword(password)) return res.status(400).json({ message: 'wrong password' });
 
-        await flat.save();
-        res.json("success");
+        const result = await Flat.updateOne({ name: flatName }, { $pull: { persons: { id: personId } } });
+        if (!result.matchedCount) return res.status(404).json({ message: 'Flat not found' });
+        res.json('success');
     } catch (err) {
+        console.log(err.message);
         res.status(500).json({ message: err.message });
-        console.log(err.message)
     }
 });
 
-
-
-// Route to fetch and increment person ID
-
-
-// Make a payment for a person in a flat
+/* ---------- payments ---------- */
 
 router.post('/flats/:flatName/persons/:personId/payment', async (req, res) => {
     try {
         const { flatName, personId } = req.params;
-        const { amount, method, transactionId } = req.body;
+        const amount = toMoney(req.body.amount);
+        const method = str(req.body.method, 50);
+        const transactionId = str(req.body.transactionId);
+        const requestId = str(req.body.requestId, 100);
+        if (amount === null) return res.status(400).json({ message: 'Amount must be a valid number' });
+        if (!method) return res.status(400).json({ message: 'Payment method is required' });
 
-        // Find flat by name
+        const entry = { date: new Date(), amount, method, transactionId, by: req.session.username };
+        if (requestId) entry.requestId = requestId;
+
+        // One atomic update: the balance change and the history entry are applied
+        // together, and a repeated requestId (double click, retry) matches nothing.
+        const personMatch = requestId
+            ? { id: personId, 'history.requestId': { $ne: requestId } }
+            : { id: personId };
+        const updated = await Flat.findOneAndUpdate(
+            { name: flatName, persons: { $elemMatch: personMatch } },
+            { $inc: { 'persons.$.pending': -amount }, $push: { 'persons.$.history': entry } },
+            { new: true }
+        );
+
+        if (updated) return res.status(200).json(findPerson(updated, personId));
+
         const flat = await Flat.findOne({ name: flatName });
-        if (!flat) {
-            return res.status(404).json({ message: 'Flat not found' });
-        }
-
-        // Find person by custom ID
-        const person = flat.persons.find(p => p.id === personId);
-        if (!person) {
-            return res.status(404).json({ message: 'Person not found' });
-        }
-
-        // Update pending amount and add to history
-        person.pending -= amount;
-        person.history.push({
-            date: new Date(),
-            amount,
-            method,
-            transactionId,
-            by: req.session.username
-        });
-
-        // Save updated flat
-        const updatedFlat = await flat.save();
-
-        // Respond with updated person object
-        res.status(200).json(person);
+        if (!flat) return res.status(404).json({ message: 'Flat not found' });
+        const person = findPerson(flat, personId);
+        if (!person) return res.status(404).json({ message: 'Person not found' });
+        // Same requestId already recorded: report success without charging again.
+        return res.status(200).json(person);
     } catch (err) {
-        res.status(500).json({ message: err.message });
         console.log(err.message);
+        res.status(500).json({ message: err.message });
     }
 });
+
 router.delete('/flats/:flatName/persons/:personId/payment/:paymentId', async (req, res) => {
     try {
         const { flatName, personId, paymentId } = req.params;
-        const { password } = req.body;
+        const { password } = req.body || {};
 
-        // Verify user is authorized (only user 'B' can delete)
-        if (req.session.username !== 'B') {
+        if (!isAdmin(req.session.username)) {
             return res.status(403).json({ message: 'Unauthorized to delete payment' });
         }
+        if (!checkPassword(password)) return res.status(400).json({ message: 'Invalid password' });
+        if (!mongoose.isValidObjectId(paymentId)) return res.status(404).json({ message: 'Payment not found' });
 
-        // Verify password (replace with your actual password validation logic)
-        if (!password || password !== process.env.PASSWORD) { // Example: Use environment variable for password
-            return res.status(400).json({ message: 'Invalid password' });
-        }
+        const flat = await Flat.findOne({ name: flatName }).lean();
+        if (!flat) return res.status(404).json({ message: 'Flat not found' });
+        const person = findPerson(flat, personId);
+        if (!person) return res.status(404).json({ message: 'Person not found' });
+        const payment = person.history.find((h) => String(h._id) === paymentId);
+        if (!payment) return res.status(404).json({ message: 'Payment not found' });
 
-        // Find flat by name
-        const flat = await Flat.findOne({ name: flatName });
-        if (!flat) {
-            return res.status(404).json({ message: 'Flat not found' });
-        }
-
-        // Find person by custom ID
-        const person = flat.persons.find(p => p.id === personId);
-        if (!person) {
-            return res.status(404).json({ message: 'Person not found' });
-        }
-
-        // Find payment by paymentId in person's history
-        const paymentIndex = person.history.findIndex(h => h.id === paymentId);
-        if (paymentIndex === -1) {
-            return res.status(404).json({ message: 'Payment not found' });
-        }
-
-        // Get the payment to be deleted
-        const payment = person.history[paymentIndex];
-
-        // Restore the pending amount
-        person.pending += payment.amount;
-
-        // Remove the payment from history
-        person.history.splice(paymentIndex, 1);
-
-        // Save updated flat
-        await flat.save();
-
-        // Respond with success
+        const pid = new mongoose.Types.ObjectId(paymentId);
+        // Only succeeds while the payment is still there, so two deletes of the
+        // same payment cannot restore the amount twice.
+        const result = await Flat.updateOne(
+            { name: flatName, persons: { $elemMatch: { id: personId, 'history._id': pid } } },
+            {
+                $inc: { 'persons.$.pending': Number(payment.amount) || 0 },
+                $pull: { 'persons.$.history': { _id: pid } },
+            }
+        );
+        if (!result.modifiedCount) return res.status(404).json({ message: 'Payment not found' });
         res.status(200).json({ message: 'Payment deleted successfully' });
     } catch (err) {
         console.error(err.message);
         res.status(500).json({ message: 'Server error' });
     }
 });
+
+/* ---------- backup & months ---------- */
+
 router.post('/backup', async (req, res) => {
-  try {
-    const { jsonData, csvContent } = req.body;
-
-    // Save backup as you already do
-    const backup = new Backup({
-      date: jsonData.date,
-      data: jsonData,
-      csv: csvContent
-    });
-    await backup.save();
-
-    // Prepare receivers
-    const receivers = (process.env.MANAGERS || "")
-      .split(",")
-      .map(v => v.trim())
-      .filter(Boolean);
-
-    // Async email send (won’t block or crash)
-    (async () => {
-      try {
-        if (!receivers.length) {
-          console.log("⚠️ No MANAGERS emails set in .env — skipping email");
-          return;
-        }
-
-        await mailTransporter.sendMail({
-          from: process.env.GMAIL_USER,
-          to: receivers.join(","),
-          subject: "BSM Monthly Backup CSV",
-          text: "Attached is the backup CSV for this month.",
-          attachments: [
-            {
-              filename: `backup.csv`,
-              content: Buffer.from(csvContent, "utf8"),
-              contentType: "text/csv"
-            }
-          ]
-        });
-
-        console.log("📨 Backup CSV emailed to:", receivers.join(","));
-      } catch (err) {
-        console.log("⚠️ Email send failed (ignored):", err.message);
-      }
-    })();
-
-    res.status(200).json({ message: "Backup saved successfully." });
-
-  } catch (error) {
-    console.error("Error saving backup:", error.message);
-    res.status(500).json({ error: "Failed to save backup." });
-  }
-});
-router.put('/new-month', async (req, res) => {
     try {
-        // Fetch all flats with persons
-        const flats = await Flat.find();
+        const { jsonData, csvContent } = req.body || {};
+        if (!jsonData || typeof csvContent !== 'string') {
+            return res.status(400).json({ error: 'jsonData and csvContent are required' });
+        }
+        await Backup.create({ date: jsonData.date, data: jsonData, csv: csvContent });
 
-        // Update pending for each person in each flat
-        const updatedFlats = await Promise.all(flats.map(async flat => {
-            // Update pending for each person in the flat
-            flat.persons.forEach(person => {
-                // Calculate new pending amount for new month
-                person.pending += person.rent;
-            });
-
-            // Save updated flat
-            return await flat.save();
-        }));
-
-        res.json("success");
+        // Awaited on purpose: a serverless function may be frozen as soon as the
+        // response is sent, so a fire-and-forget email could never go out.
+        let emailed = false;
+        const receivers = (process.env.MANAGERS || '').split(',').map((v) => v.trim()).filter(Boolean);
+        if (!receivers.length) {
+            console.log('No MANAGERS emails set — skipping email');
+        } else {
+            try {
+                await mailTransporter.sendMail({
+                    from: process.env.GMAIL_EMAIL,
+                    to: receivers.join(','),
+                    subject: 'BSM Monthly Backup CSV',
+                    text: 'Attached is the backup CSV for this month.',
+                    attachments: [
+                        { filename: 'backup.csv', content: Buffer.from(csvContent, 'utf8'), contentType: 'text/csv' },
+                    ],
+                });
+                emailed = true;
+            } catch (err) {
+                console.log('Email send failed:', err.message);
+            }
+        }
+        res.status(200).json({ message: 'Backup saved successfully.', emailed });
     } catch (error) {
-        console.error('Error updating pending amounts for new month:', error.message);
-        res.status(500).json({ error: 'Failed to update pending amounts for new month' });
+        console.error('Error saving backup:', error.message);
+        res.status(500).json({ error: 'Failed to save backup.' });
     }
 });
-router.post("/login", (req, res) => {
+
+router.post('/next-month', async (req, res) => {
+    const { newMonth, password } = req.body || {};
+    if (!checkPassword(password)) return res.status(400).json('wrong password');
+    if (typeof newMonth !== 'string' || !MONTH_RE.test(newMonth)) return res.status(400).json('invalid month');
     try {
-        const { username, password } = req.body;
+        if (await Month.exists({ month: newMonth })) return res.status(404).json('month already exist');
 
-        // Check for missing credentials
+        // Freeze the month being closed: store its final state as its snapshot.
+        const closing = await Month.findOne().sort({ date: -1 });
+        const snapshot = await Flat.find().lean();
+
+        try {
+            await Month.create({ month: newMonth, date: Date.now(), data: [] });
+        } catch (err) {
+            // Unique index: a second click / parallel request loses here and
+            // never adds the rent a second time.
+            if (err.code === 11000) return res.status(404).json('month already exist');
+            throw err;
+        }
+
+        if (closing) {
+            closing.data = snapshot;
+            await closing.save();
+        }
+
+        // Add one month's rent to every tenant's balance in a single server-side update.
+        await Flat.updateMany({}, [
+            {
+                $set: {
+                    persons: {
+                        $map: {
+                            input: '$persons',
+                            as: 'p',
+                            in: {
+                                $mergeObjects: [
+                                    '$$p',
+                                    { pending: { $add: [{ $ifNull: ['$$p.pending', 0] }, { $ifNull: ['$$p.rent', 0] }] } },
+                                ],
+                            },
+                        },
+                    },
+                },
+            },
+        ]);
+        res.json('success');
+    } catch (err) {
+        console.log('error creating new month: ' + err.message);
+        res.status(500).json('server error');
+    }
+});
+
+/* ---------- auth & documents ---------- */
+
+router.get('/logout', (req, res) => {
+    res.clearCookie('token');
+    res.json('success');
+});
+
+router.post('/login', (req, res) => {
+    try {
+        const { username, password } = req.body || {};
         if (!username || !password) {
-            res.status(400).json({ status: "error", message: "Invalid credentials" });
-            return; // Ensure no further code is executed
+            return res.status(400).json({ status: 'error', message: 'Invalid credentials' });
         }
-
-        const validUsernames = process.env.USERNAMES.split(",");
-
-        // Check if username exists
-        if (!validUsernames.includes(username)) {
-            res.status(400).json({ status: "error", message: "User not found" });
-            return; // Ensure no further code is executed
+        if (!usernames().includes(username)) {
+            return res.status(400).json({ status: 'error', message: 'User not found' });
         }
-
-        // Check password
-        if (password !== process.env.PASSWORD) {
-            res.status(400).json({ status: "error", message: "Wrong password" });
-            return; // Ensure no further code is executed
+        if (!checkPassword(password)) {
+            return res.status(400).json({ status: 'error', message: 'Wrong password' });
         }
-
-        // Generate JWT token
-        const token = jwt.sign({ username }, process.env.SECRET, { expiresIn: "14d" });
-
-        // Set cookie with JWT token
+        const token = jwt.sign({ username }, process.env.SECRET, { expiresIn: '14d' });
         res.cookie('token', token, {
-            maxAge: 1209600000, // 14 days in milliseconds
-            httpOnly: true
+            maxAge: 14 * 24 * 60 * 60 * 1000,
+            httpOnly: true,
+            sameSite: 'lax',
+            secure: req.secure,
         });
-
-        // Send success response
-        res.status(200).json({ status: "success", message: "Login successful" });
+        res.status(200).json({ status: 'success', message: 'Login successful' });
     } catch (err) {
         console.error(err.message);
-        res.status(500).json({ status: "error", message: "Server error, please try again later" });
+        res.status(500).json({ status: 'error', message: 'Server error, please try again later' });
     }
 });
-router.get("/documents/:id", async (req, res) => {
-    const { id } = req.params;
-    const data = Buffer.from(await getFile(id))
 
-    if (data) { res.write(data); res.end(); return }
-
-});
-router.post("/next-month",async(req,res)=>{
-    const {newMonth,password}=req.body;
-    if(password != process.env.PASSWORD){return res.status(400).json("wrong password")};
-    try{
-    const month = await Month.findOne({month:newMonth});
-    if(month){return res.status(404).json("month already exist")};
-    const flats = await Flat.find();
-
-        
-    const CreatedMonth = new Month({
-        month: newMonth,
-        date: Date.now(),
-        data: [], // Initialize with empty array or desired default value
-      });
-      await CreatedMonth.save();
-      // Update pending for each person in each flat
-        const updatedFlats = await Promise.all(flats.map(async flat => {
-            // Update pending for each person in the flat
-            flat.persons.forEach(person => {
-                // Calculate new pending amount for new month
-                person.pending += person.rent;
-            });
-
-            // Save updated flat
-            return await flat.save();
-        }));
-        console.log("okay");
-      res.json("success")}catch(err){
-console.log("error creating new month:_____"+err.message);
-res.status(500).json("server error")
-      }
-
-})
-const changeStream = Flat.watch();
-changeStream.on("change", async (change) => {
+router.get('/documents/:id', async (req, res) => {
     try {
-        const month = await Month.findOne({}).sort({ date: -1 });
-        
-
-        month.data = await Flat.find();
-        await month.save(); // <-- this is where VersionError was blowing up
-
-        console.log("month saved " + month.month);
-
+        const data = await getFile(req.params.id);
+        res.set('Cache-Control', 'private, max-age=3600');
+        res.send(Buffer.from(data));
     } catch (err) {
-        if (err.name === "VersionError") {
-            console.log("⚠️ VersionError while saving month (ignored):", err.message);
-        } else {
-            console.log("⚠️ changeStream error:", err.message);
-        }
-        // Do not throw — silently absorb so server doesn't die
+        const status = err.code === 404 || err.response?.status === 404 ? 404 : 500;
+        console.error('Error fetching document:', err.message);
+        res.status(status).json({ message: status === 404 ? 'Document not found' : 'Could not load document' });
     }
 });
 

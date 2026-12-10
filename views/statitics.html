@@ -177,6 +177,11 @@
 
     <script>
         var fullData, currentMonth, currentYear, currentYearN, data;
+        function escapeHtml(value) {
+            return String(value ?? '').replace(/[&<>"']/g, c => ({
+                '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+            }[c]));
+        }
         const monthNames = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
         
         fetch("/api/month-statitics")
@@ -288,13 +293,13 @@
                 
                 tableHTML += `
                     <tr>
-                        <td style="font-weight: 600;">${name}</td>
-                        <td style="color: var(--text-3);">${flat}</td>
+                        <td style="font-weight: 600;">${escapeHtml(name)}</td>
+                        <td style="color: var(--text-3);">${escapeHtml(flat)}</td>
                         <td style="color: var(--text-3); font-size: 0.8rem;">${new Date(date).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}</td>
                         <td ${amtClass}>${displayAmt}</td>
-                        <td><span class="badge" ${isUpdate ? 'style="background: var(--primary); color: white; border-color: transparent;"' : ''}>${isUpdate ? 'Update' : method}</span></td>
-                        <td style="font-weight: 600;">${by || '--'}</td>
-                        <td style="color: var(--text-4); font-size: 0.8rem;">${transactionId || '--'}</td>
+                        <td><span class="badge" ${isUpdate ? 'style="background: var(--primary); color: white; border-color: transparent;"' : ''}>${isUpdate ? 'Update' : escapeHtml(method)}</span></td>
+                        <td style="font-weight: 600;">${escapeHtml(by || '--')}</td>
+                        <td style="color: var(--text-4); font-size: 0.8rem;">${escapeHtml(transactionId || '--')}</td>
                     </tr>
                 `;
             });

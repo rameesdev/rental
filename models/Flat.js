@@ -30,8 +30,9 @@ const personSchema = new Schema({
             date: { type: Date, default: Date.now },
             amount: Number,
             method: String,
-            transactionId: String
-            ,by:String
+            transactionId: String,
+            by: String,
+            requestId: String // client-generated id so a retried payment is not applied twice
         }
     ]
 });

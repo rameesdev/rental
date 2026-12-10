@@ -12,6 +12,7 @@ const monthSchema = new mongoose.Schema({
     month: {
       type: String,
       required: true,
+      unique: true,
       validate: {
         validator: function(v) {
           // Validate that month is in the format mm/yyyy

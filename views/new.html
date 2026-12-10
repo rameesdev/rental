@@ -1052,6 +1052,8 @@
         let selectedMonth;
         let currentMonth;
         let user = "";
+        let isAdmin = false;
+        let paymentRequestId = null;
         let flats = {};
         let selectedFlat = null;
         let currentPersonIndex = null;
@@ -1063,6 +1065,18 @@
             const year = date.getFullYear();
             month = month.toString().padStart(2, '0');
             return `${month}/${year}`;
+        }
+
+        // Escape anything user-entered before it goes into innerHTML.
+        function escapeHtml(value) {
+            return String(value ?? '').replace(/[&<>"']/g, c => ({
+                '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+            }[c]));
+        }
+
+        function newRequestId() {
+            if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+            return Date.now().toString(36) + Math.random().toString(36).slice(2);
         }
 
         /* ---- Avatar color ---- */
@@ -1169,10 +1183,12 @@
             try {
                 const url = (month) ? '/api/flats?month=' + month : '/api/flats';
                 const response = await fetch(url);
+                if (response.status === 401) { location.reload(); return; }
                 if (!response.ok) throw new Error('Failed to fetch flats');
                 const responseData = await response.json();
                 const fetchedFlats = responseData.flats;
                 user    = responseData.username;
+                isAdmin = !!responseData.isAdmin;
                 if (responseData.months) {
                     months  = responseData.months;
                 }
@@ -1252,10 +1268,10 @@
                 const nameCell = row.insertCell(0);
                 nameCell.innerHTML = `
                     <div class="td-name">
-                        <div class="person-avatar ${avatarClass(index)}">${getInitials(person.name)}</div>
+                        <div class="person-avatar ${avatarClass(index)}">${escapeHtml(getInitials(person.name))}</div>
                         <div>
-                            <div class="person-name">${person.name}</div>
-                            <div class="person-mobile">${person.mobile}</div>
+                            <div class="person-name">${escapeHtml(person.name)}</div>
+                            <div class="person-mobile">${escapeHtml(person.mobile)}</div>
                         </div>
                     </div>`;
 
@@ -1380,7 +1396,7 @@
             let result = await prompt(`Enter password to delete '${person.name}'`);
             if (!result) return;
             try {
-                const response = await fetch(`/api/flats/${selectedFlat}/persons/${person.id}`, {
+                const response = await fetch(`/api/flats/${encodeURIComponent(selectedFlat)}/persons/${person.id}`, {
                     method: "DELETE",
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ password: result })
@@ -1436,7 +1452,7 @@
             formData.append('qrid', qrid);
             document.getElementById("uploadProgress").style.display = "block";
             try {
-                const response = await fetch(`/api/flats/${selectedFlat}/persons`, {
+                const response = await fetch(`/api/flats/${encodeURIComponent(selectedFlat)}/persons`, {
                     method: 'POST',
                     body: formData
                 });
@@ -1457,6 +1473,7 @@
         /* ---- Payment Modal ---- */
         function openPaymentModal(personIndex) {
             currentPersonIndex = personIndex;
+            paymentRequestId = newRequestId(); // same id on retry, so the server never charges twice
             const personName = flats[selectedFlat][currentPersonIndex].name;
             document.getElementById('payment-modal').style.display = 'flex';
             document.getElementById('payment-person-name').textContent = `💰 Paying: ${personName}`;
@@ -1475,6 +1492,7 @@
             document.getElementById('payment-modal').style.display = 'none';
             document.getElementById('payment-form').reset();
             currentPersonIndex = null;
+            paymentRequestId = null;
             
             const submitBtn = document.getElementById('submit-payment-btn');
             if(submitBtn) {
@@ -1504,15 +1522,15 @@
             submitBtn.disabled = true;
             submitBtn.innerHTML = "Processing...";
             
-            const payment = { amount, method, transactionId };
+            if (!paymentRequestId) paymentRequestId = newRequestId();
+            const payment = { amount, method, transactionId, requestId: paymentRequestId };
             try {
-                const response = await fetch(`/api/flats/${selectedFlat}/persons/${person.id}/payment`, {
+                const response = await fetch(`/api/flats/${encodeURIComponent(selectedFlat)}/persons/${person.id}/payment`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(payment)
                 });
                 if (!response.ok) throw new Error('Failed to make payment');
-                person.pending -= amount;
                 closePaymentModal();
                 closeHistory();
                 await fetchFlats();
@@ -1536,7 +1554,7 @@
                 return;
             }
             try {
-                const response = await fetch(`/api/flats/${selectedFlat}/persons/${personId}/payment/${paymentId}`, {
+                const response = await fetch(`/api/flats/${encodeURIComponent(selectedFlat)}/persons/${personId}/payment/${paymentId}`, {
                     method: 'DELETE',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ password })
@@ -1595,7 +1613,7 @@
                     <div class="history-amount" style="color: ${amtColor}; font-size: ${isNameChange ? '1.05rem' : '0.95rem'}">
                         ${isNameChange ? '🔄 ' : ''}${displayAmt}
                     </div>
-                    <div class="history-meta" style="${isNameChange ? 'color: var(--text-1); font-weight: 500;' : ''}">${formattedDate} · by ${payment.by || '--'}${payment.transactionId ? ' · ' + payment.transactionId : ''}</div>`;
+                    <div class="history-meta" style="${isNameChange ? 'color: var(--text-1); font-weight: 500;' : ''}">${formattedDate} · by ${escapeHtml(payment.by || '--')}${payment.transactionId ? ' · ' + escapeHtml(payment.transactionId) : ''}</div>`;
 
                 const right = document.createElement('div');
                 right.style.display = 'flex';
@@ -1613,7 +1631,7 @@
                 }
                 right.appendChild(methodBadge);
 
-                if (user === 'B') {
+                if (isAdmin) {
                     const delBtn = document.createElement('button');
                     delBtn.className = 'delete-btn';
                     delBtn.textContent = '🗑';
@@ -1668,40 +1686,6 @@
 
         function closeHistory() {
             document.getElementById('history-section').classList.remove('active');
-        }
-
-        /* ---- New Month (old-style via PUT) ---- */
-        async function newMonth() {
-            const confirmed = confirm("Are you sure you want to start a new month?");
-            if (confirmed) {
-                try {
-                    let csvContent = "";
-                    csvContent += "Flat,Name,Mobile,Rent,Pending\n";
-                    const jsonData = { date: new Date(), flats };
-                    Object.keys(flats).forEach(flatName => {
-                        flats[flatName].forEach(person => {
-                            csvContent += `${flatName},${person.name},${person.mobile},${person.rent},${person.pending.toFixed(2)}\n`;
-                        });
-                    });
-                    try {
-                        const response = await fetch('/api/new-month', {
-                            method: 'PUT',
-                            headers: { 'Content-Type': 'application/json' }
-                        });
-                        if (!response.ok) throw new Error('Failed to update pending amounts');
-                        fetchFlats().then(() => selectFlat());
-                    } catch (error) {
-                        console.error('Error handling new month:', error.message);
-                        alert('Failed to update pending amounts. Please try again.');
-                        return;
-                    }
-                    await sendToServer(jsonData, csvContent);
-                    displayFlatDetails();
-                } catch (error) {
-                    console.error('Error sending data:', error.message);
-                    alert('Failed to send data to server.');
-                }
-            }
         }
 
         /* ---- Send Backup to Server ---- */
@@ -1763,7 +1747,8 @@
                     body: JSON.stringify({ jsonData, csvContent })
                 });
                 if (!response.ok) throw new Error("Failed to send backup email");
-                alert("Backup emailed successfully!");
+                const result = await response.json();
+                alert(result.emailed ? "Backup emailed successfully!" : "Backup saved, but the email could not be sent.");
             } catch (err) {
                 console.error(err);
                 alert("Failed to send backup mail.");
@@ -1825,7 +1810,7 @@
                 // Record the name change in history
                 const payment = { amount: 0, method: "Customer Changed", transactionId: `${oldName} -> ${name}` };
                 try {
-                    await fetch(`/api/flats/${selectedFlat}/persons/${personId}/payment`, {
+                    await fetch(`/api/flats/${encodeURIComponent(selectedFlat)}/persons/${personId}/payment`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify(payment)
@@ -1836,7 +1821,7 @@
             formData.append('id', personId);
 
             try {
-                const response = await fetch(`/api/flats/${selectedFlat}/persons/${personId}`, {
+                const response = await fetch(`/api/flats/${encodeURIComponent(selectedFlat)}/persons/${personId}`, {
                     method: 'PUT',
                     body: formData
                 });
